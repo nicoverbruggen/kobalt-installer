@@ -11,3 +11,5 @@ Build with CMake 3.22+, Ninja, a native compiler, and Qt 6.11+ with Widgets and 
 | Windows | From the Visual Studio x64 developer prompt with NSIS installed, run `cmake --preset windows` and `cmake --build --preset windows-exe`. The portable executable is in `build/installer-windows/`. |
 
 Run `cmake --build --preset <host>` and `ctest --preset <host>` to test package handling on fake drives and check startup headlessly. The installer repository builds independently of the Kobalt reader repository.
+
+GitHub Actions builds and smoke-tests five packages on pushes, pull requests, and manual runs. Download the Windows x64 or ARM64 portable executable, the Linux amd64 or ARM64 AppImage, or the zipped macOS ARM64 app from the run's artifacts. On Linux, mark the downloaded AppImage executable before launching it.

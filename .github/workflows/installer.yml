@@ -1,0 +1,120 @@
+name: Build installer
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            qt_host: windows
+            qt_arch: win64_msvc2022_64
+          - arch: arm64
+            runner: windows-11-arm
+            qt_host: windows_arm64
+            qt_arch: win64_msvc2022_arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: '6.11.3'
+          host: ${{ matrix.qt_host }}
+          arch: ${{ matrix.qt_arch }}
+          dir: ${{ github.workspace }}/build/sdk
+      - name: Install NSIS
+        run: choco install nsis --yes --no-progress
+      - name: Build, test and package
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VS=%%i"
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -arch=${{ matrix.arch }} -host_arch=${{ matrix.arch }} || exit /b 1
+          cmake --preset windows "-DCMAKE_PREFIX_PATH=%QT_ROOT_DIR%" || exit /b 1
+          cmake --build --preset windows || exit /b 1
+          ctest --preset windows || exit /b 1
+          cmake --build --preset windows-exe || exit /b 1
+          start "" /wait "build\installer-windows\Kobalt-Installer-Windows.exe" /SMOKE || exit /b 1
+          ren "build\installer-windows\Kobalt-Installer-Windows.exe" "Kobalt-Installer-Windows-${{ matrix.arch }}.exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Kobalt-Installer-Windows-${{ matrix.arch }}
+          path: build/installer-windows/Kobalt-Installer-Windows-${{ matrix.arch }}.exe
+          if-no-files-found: error
+
+  linux:
+    name: Linux AppImage ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            machine: x86_64
+            tool_sha: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+            runtime_sha: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            machine: aarch64
+            tool_sha: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
+            runtime_sha: 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
+    runs-on: ${{ matrix.runner }}
+    container: ghcr.io/nicoverbruggen/kobuild@sha256:c08fdbb1a2bdb2878f32b1f985061ad2cb6bc9334872dda10296cb733f8834fe
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prepare AppImage tools
+        run: |
+          mkdir -p build/tools
+          cd build/tools
+          curl -fLsS --retry 3 -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-${{ matrix.machine }}.AppImage
+          curl -fLsS --retry 3 -o runtime https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-${{ matrix.machine }}
+          echo "${{ matrix.tool_sha }}  appimagetool" | sha256sum -c -
+          echo "${{ matrix.runtime_sha }}  runtime" | sha256sum -c -
+          chmod +x appimagetool
+      - name: Build, test and package
+        run: |
+          cmake --preset linux -DQt6_DIR=/opt/Qt/6.11.3/linux/lib/cmake/Qt6 \
+            -DKOBALT_APPIMAGETOOL="$PWD/build/tools/appimagetool" \
+            -DKOBALT_APPIMAGE_RUNTIME="$PWD/build/tools/runtime"
+          cmake --build --preset linux
+          ctest --preset linux
+          cmake --build --preset appimage
+          QT_QPA_PLATFORM=offscreen APPIMAGE_EXTRACT_AND_RUN=1 build/installer-linux/Kobalt-Installer-${{ matrix.machine }}.AppImage --smoke-test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Kobalt-Installer-Linux-${{ matrix.arch }}
+          path: build/installer-linux/Kobalt-Installer-${{ matrix.machine }}.AppImage
+          if-no-files-found: error
+
+  macos:
+    name: macOS arm64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: '6.11.3'
+          dir: ${{ github.workspace }}/build/sdk
+      - name: Build, test and package
+        run: |
+          cmake --preset mac -DCMAKE_OSX_ARCHITECTURES=arm64
+          cmake --build --preset mac
+          ctest --preset mac
+          cmake --install build/installer-mac --prefix build/package
+          app="build/package/Kobalt Installer.app"
+          exe="$app/Contents/MacOS/Kobalt Installer"
+          test "$(lipo -archs "$exe")" = arm64
+          codesign --verify --deep --strict "$app"
+          "$exe" --smoke-test
+          ditto -c -k --keepParent "$app" build/Kobalt-Installer-macOS-arm64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Kobalt-Installer-macOS-arm64
+          path: build/Kobalt-Installer-macOS-arm64.zip
+          if-no-files-found: error
