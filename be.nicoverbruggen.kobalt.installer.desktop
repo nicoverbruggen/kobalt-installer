@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kobalt Installer
+Comment=Install Kobalt on a connected Kobo
+Exec=kobalt-installer
+Icon=be.nicoverbruggen.kobalt.installer
+Categories=Utility;
+Terminal=false

@@ -1,0 +1,501 @@
+#include "installer.h"
+
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QEventLoop>
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLockFile>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QSet>
+#include <QStorageInfo>
+#include <QTimer>
+#include <QVariant>
+
+#include <miniz.h>
+
+#ifdef Q_OS_WIN
+#  include <qt_windows.h>
+#endif
+
+#include <array>
+#include <filesystem>
+#include <optional>
+#include <stdexcept>
+
+namespace installer {
+namespace {
+constexpr qsizetype maxDownload = 128 * 1024 * 1024;
+const QString assetsPath = ".adds/kobalt/assets/";
+const QString manifestPath = assetsPath + "manifest.json";
+const QString markerPath = ".kobo/version";
+const QString removalMarker = ".adds/kobalt/uninstall";
+
+[[noreturn]] void fail(const QString &message)
+{
+    throw std::runtime_error(message.toUtf8().toStdString());
+}
+
+QByteArray sha256(const QByteArray &bytes)
+{
+    return QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
+}
+
+bool validRelativePath(const QString &relative)
+{
+    static const QRegularExpression component(R"(^[a-zA-Z0-9._+ -]+$)");
+    static const QRegularExpression reserved(
+            R"(^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$))",
+            QRegularExpression::CaseInsensitiveOption);
+    for (const auto &part : relative.split('/')) {
+        if (!component.match(part).hasMatch() || part.startsWith(' ') || part.endsWith(' ')
+            || part.endsWith('.') || reserved.match(part).hasMatch())
+            return false;
+    }
+    return true;
+}
+
+QString devicePath(const QString &root, const QString &relative)
+{
+    if (!validRelativePath(relative))
+        fail("Invalid path in the package: " + relative);
+    QString path = root;
+    for (const auto &component : relative.split('/')) {
+        path = QDir(path).filePath(component);
+        const QFileInfo info(path);
+        if (info.isSymLink() || info.isJunction())
+            fail("The Kobo contains a linked path: " + relative);
+    }
+    return path;
+}
+
+KobaltState kobaltState(const QString &root)
+{
+    const auto hasFile = [&](const QString &path) {
+        return QFileInfo(devicePath(root, path)).isFile();
+    };
+    const bool installed = hasFile(removalMarker);
+    if (hasFile(".adds/kobalt/uninstall-now")
+        || (!installed && (hasFile(".adds/kobalt/.initialized")
+                           || hasFile(".adds/.kobalt.initialized"))))
+        return KobaltState::RemovalPending;
+    return installed ? KobaltState::Installed : KobaltState::Missing;
+}
+
+QByteArray marker(const QString &root)
+{
+    QFile file(devicePath(root, markerPath));
+    if (!file.open(QIODevice::ReadOnly) || file.size() > 4096)
+        fail("This folder does not have a Kobo version file. Select the Kobo drive itself.");
+    return file.readAll();
+}
+
+QString systemPath(int qtMajor)
+{
+    return qtMajor == 5 ? ".kobo/KoboRoot.tgz" : ".kobo/Kobo.tgz";
+}
+
+bool hasPendingUpdate(const QString &root)
+{
+    return QFileInfo::exists(devicePath(root, systemPath(5)))
+            || QFileInfo::exists(devicePath(root, systemPath(6)));
+}
+
+void requireNoPendingUpdate(const QString &root)
+{
+    if (hasPendingUpdate(root))
+        fail("An update is already on the Kobo. Eject it, let the update finish, then reconnect.");
+}
+
+QString readVersion(const QString &root, const QString &relative, const QString &key)
+{
+    QFile file(devicePath(root, relative));
+    constexpr qint64 limit = 128 * 1024;
+    if (!QFileInfo(file).isFile() || !file.open(QIODevice::ReadOnly) || file.size() > limit)
+        return {};
+    const auto json = file.read(limit + 1);
+    if (json.size() > limit)
+        return {};
+    const auto version = QJsonDocument::fromJson(json).object().value(key).toString().trimmed();
+    return version.size() <= 80 ? version : QString();
+}
+
+std::optional<std::array<qint64, 5>> versionParts(const QString &version)
+{
+    static const QRegularExpression pattern(
+            R"(^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-(alpha|beta|rc)\.(\d+))?$)",
+            QRegularExpression::CaseInsensitiveOption);
+    const auto match = pattern.match(version);
+    if (!match.hasMatch())
+        return std::nullopt;
+
+    const auto stage = match.captured(4).toLower();
+    const int rank = stage == "alpha" ? 0 : stage == "beta" ? 1 : stage == "rc" ? 2 : 3;
+    std::array<qint64, 5> parts{0, 0, 0, rank, 0};
+    for (const int capture : {1, 2, 3, 5}) {
+        const auto number = match.captured(capture);
+        if (number.isEmpty())
+            continue;
+        bool ok = false;
+        parts[capture - 1] = number.toLongLong(&ok);
+        if (!ok)
+            return std::nullopt;
+    }
+    return parts;
+}
+
+void verifyDevice(const Device &device)
+{
+    if (QDir(device.root).canonicalPath() != device.root
+        || sha256(marker(device.root)) != device.identity)
+        fail("The selected Kobo changed. Reconnect it and select its drive again.");
+}
+
+class Zip
+{
+public:
+    explicit Zip(const QByteArray &bytes)
+    {
+        if (!mz_zip_reader_init_mem(&archive, bytes.constData(), bytes.size(), 0))
+            fail("The downloaded package could not be opened as a ZIP.");
+    }
+
+    ~Zip() { mz_zip_reader_end(&archive); }
+
+    QHash<QString, mz_zip_archive_file_stat> files()
+    {
+        QHash<QString, mz_zip_archive_file_stat> files;
+        QSet<QString> seen;
+        const auto count = mz_zip_reader_get_num_files(&archive);
+        if (count > 3000)
+            fail("The package contains too many files.");
+        quint64 size = 0;
+        for (mz_uint index = 0; index < count; ++index) {
+            mz_zip_archive_file_stat info{};
+            if (!mz_zip_reader_file_stat(&archive, index, &info) || !info.m_is_supported
+                || mz_zip_reader_get_filename(&archive, index, nullptr, 0) > sizeof(info.m_filename)
+                || ((info.m_external_attr >> 16) & 0170000) == 0120000)
+                fail("The package contains an unsupported ZIP entry.");
+            auto path = QString::fromUtf8(info.m_filename);
+            if (info.m_is_directory && path.endsWith('/'))
+                path.chop(1);
+            const auto folded = path.toCaseFolded();
+            if (!validRelativePath(path) || seen.contains(folded))
+                fail("The package contains an invalid or duplicate path: " + path);
+            seen.insert(folded);
+            if (info.m_is_directory)
+                continue;
+            if (info.m_uncomp_size > maxDownload || size + info.m_uncomp_size > maxDownload)
+                fail("The unpacked package is too large.");
+            size += info.m_uncomp_size;
+            files.insert(path, info);
+        }
+        return files;
+    }
+
+    QByteArray read(const mz_zip_archive_file_stat &info)
+    {
+        QByteArray bytes(qsizetype(info.m_uncomp_size), Qt::Uninitialized);
+        if (!mz_zip_reader_extract_to_mem(&archive, info.m_file_index, bytes.data(), bytes.size(), 0))
+            fail("The package contains a damaged ZIP entry.");
+        return bytes;
+    }
+
+private:
+    mz_zip_archive archive{};
+};
+
+struct File
+{
+    QString path;
+    QByteArray bytes;
+};
+
+QList<File> packageFiles(const Release &release, const QByteArray &bytes, int qtMajor)
+{
+    if (bytes.size() != release.size || sha256(bytes) != release.digest)
+        fail("The download did not match GitHub’s SHA-256 checksum.");
+
+    Zip zip(bytes);
+    auto entries = zip.files();
+    const auto system = systemPath(qtMajor);
+    if (!entries.contains(manifestPath) || !entries.contains(system))
+        fail("The package is missing the asset manifest or firmware update file.");
+    const auto manifestBytes = zip.read(entries.take(manifestPath));
+    const auto update = zip.read(entries.take(system));
+    const auto manifest = QJsonDocument::fromJson(manifestBytes).object();
+    const auto files = manifest.value("files").toArray();
+    if (manifest.value("schema").toInt() != 1 || manifest.value("version").toString() != release.tag
+        || files.isEmpty() || !update.startsWith(QByteArray::fromHex("1f8b")))
+        fail("The release package has an invalid manifest or update file.");
+
+    QList<File> output;
+    for (const auto &value : files) {
+        const auto asset = value.toObject();
+        const auto relative = asset.value("path").toString();
+        const auto path = assetsPath + relative;
+        if (!validRelativePath(relative) || !entries.contains(path))
+            fail("The package is missing an asset: " + relative);
+        auto data = zip.read(entries.take(path));
+        if (data.size() != asset.value("size").toInteger(-1)
+            || sha256(data) != asset.value("sha256").toString().toLatin1())
+            fail("The package contains a damaged asset: " + relative);
+        output.append({ path, std::move(data) });
+    }
+
+    if (!entries.isEmpty())
+        fail("The package contains files outside its asset manifest.");
+    output.append({ manifestPath, manifestBytes });
+    output.append({ system, update });
+    return output;
+}
+
+QByteArray get(QNetworkAccessManager &network, const QUrl &url, qsizetype limit)
+{
+    QNetworkRequest request(url);
+    request.setRawHeader("User-Agent", "Kobalt-Installer");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setTransferTimeout(30000);
+    auto *reply = network.get(request);
+    QEventLoop loop;
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    QObject::connect(&deadline, &QTimer::timeout, reply, &QNetworkReply::abort);
+    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    QByteArray bytes;
+    bool oversized = false;
+    const auto read = [&] {
+        if (reply->bytesAvailable() > limit - bytes.size()) {
+            oversized = true;
+            reply->abort();
+        } else {
+            bytes.append(reply->readAll());
+        }
+    };
+    QObject::connect(reply, &QIODevice::readyRead, &loop, read);
+    deadline.start(180000);
+    if (!reply->isFinished())
+        loop.exec();
+    if (!oversized && reply->error() == QNetworkReply::NoError)
+        read();
+    const auto error = reply->error();
+    const auto message = reply->errorString();
+    reply->deleteLater();
+    if (oversized)
+        fail("The server sent a larger download than expected.");
+    if (error != QNetworkReply::NoError)
+        fail("Could not download from GitHub. " + message);
+    return bytes;
+}
+}
+
+Device readDevice(const QString &root)
+{
+    const auto canonical = QDir(root).canonicalPath();
+    if (root.isEmpty() || canonical.isEmpty())
+        fail("Connect the Kobo and select its drive.");
+    const auto bytes = marker(canonical);
+    const auto fields = QString::fromUtf8(bytes).trimmed().split(',');
+    if (fields.size() < 6 || fields.first().trimmed().isEmpty())
+        fail("The Kobo version file is incomplete.");
+    const auto firmware = fields[2].trimmed();
+    static const QRegularExpression version(R"(^(4|5|6)\.([0-9]+)\.([0-9]+)(?:\.[0-9]+)*$)");
+    const auto match = version.match(firmware);
+    const int major = match.captured(1).toInt();
+    const int minor = match.captured(2).toInt();
+    if (!match.hasMatch() || (major == 4 && (minor < 38
+            || (minor == 38 && match.captured(3).toInt() < 21908))) || (major == 5 && minor < 18))
+        fail("Kobalt does not support this Kobo firmware: " + firmware);
+    const auto state = kobaltState(canonical);
+    QString installed;
+    bool versionFromBoot = false;
+    if (state == KobaltState::Installed) {
+        installed = readVersion(canonical, ".adds/kobalt/last-boot.json", "kobalt_version");
+        versionFromBoot = !installed.isEmpty();
+        if (!versionFromBoot)
+            installed = readVersion(canonical, manifestPath, "version");
+    }
+    return {canonical, firmware, sha256(bytes), major == 4 ? 5 : 6, state,
+            installed, versionFromBoot, hasPendingUpdate(canonical)};
+}
+
+QList<Device> detectDevices(const QStringList &roots)
+{
+    QList<Device> devices;
+    QSet<QString> seen;
+    for (const auto &root : roots) {
+        try {
+            auto device = readDevice(root);
+            if (!seen.contains(device.root)) {
+                seen.insert(device.root);
+                devices.append(std::move(device));
+            }
+        } catch (const std::runtime_error &) {
+            // Other mounted volumes do not have a supported Kobo firmware.
+        }
+    }
+    return devices;
+}
+
+QList<Device> findDevices(const QString &manualRoot)
+{
+    QStringList roots;
+    for (const auto &volume : QStorageInfo::mountedVolumes()) {
+        if (!volume.isReady() || volume.isReadOnly() || volume.isRoot())
+            continue;
+        const auto root = volume.rootPath();
+#ifdef Q_OS_MACOS
+        if (!root.startsWith("/Volumes/"))
+            continue;
+#elif defined(Q_OS_WIN)
+        const auto nativeRoot = QDir::toNativeSeparators(root).toStdWString();
+        const auto type = GetDriveTypeW(nativeRoot.c_str());
+        // Some USB storage reports itself as a fixed disk.
+        if (type != DRIVE_REMOVABLE && type != DRIVE_FIXED)
+            continue;
+#elif defined(Q_OS_LINUX)
+        if (!root.startsWith("/run/media/") && !root.startsWith("/media/")
+            && !root.startsWith("/mnt/") && !root.startsWith("/var/mnt/"))
+            continue;
+#endif
+        roots.append(root);
+    }
+    roots.sort();
+    if (!manualRoot.isEmpty())
+        roots.append(manualRoot);
+    return detectDevices(roots);
+}
+
+ReleaseChange releaseChange(const QString &installed, const QString &available)
+{
+    const auto from = versionParts(installed);
+    const auto to = versionParts(available);
+    if (!from || !to)
+        return ReleaseChange::Unknown;
+    if (*from < *to)
+        return ReleaseChange::Upgrade;
+    if (*from > *to)
+        return ReleaseChange::Downgrade;
+    return ReleaseChange::Reinstall;
+}
+
+void queueRemoval(const Device &device)
+{
+    verifyDevice(device);
+    QLockFile lock(devicePath(device.root, ".kobalt-install.lock"));
+    if (!lock.tryLock())
+        fail("Another installer is using this Kobo, or the drive is not writable.");
+    requireNoPendingUpdate(device.root);
+    if (kobaltState(device.root) != KobaltState::Installed)
+        fail("No active Kobalt installation was found on this Kobo.");
+    verifyDevice(device);
+    QFile markerFile(devicePath(device.root, removalMarker));
+    if (!markerFile.remove())
+        fail("Could not queue Kobalt removal. " + markerFile.errorString());
+}
+
+Release selectRelease(const QByteArray &json, int qtMajor)
+{
+    const auto releases = QJsonDocument::fromJson(json).array();
+    const auto name = QString("Kobalt-qt%1.zip").arg(qtMajor);
+    const QString download = "https://github.com/nicoverbruggen/kobalt/releases/download/";
+    static const QRegularExpression tagPattern(R"(^v\d+\.\d+(?:\.\d+)?(?:-(?:alpha|beta|rc)\.\d+)?$)",
+                                               QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression digestPattern("^sha256:[0-9a-f]{64}$");
+    QDateTime latest;
+    Release result{};
+    for (const auto &value : releases) {
+        const auto entry = value.toObject();
+        const auto tag = entry.value("tag_name").toString();
+        const auto published = QDateTime::fromString(entry.value("published_at").toString(), Qt::ISODate);
+        if (entry.value("draft").toBool() || !tagPattern.match(tag).hasMatch()
+            || !published.isValid() || (latest.isValid() && published <= latest))
+            continue;
+        for (const auto &value : entry.value("assets").toArray()) {
+            const auto asset = value.toObject();
+            if (asset.value("name").toString() != name || asset.value("state").toString() != "uploaded")
+                continue;
+            const auto digest = asset.value("digest").toString();
+            const auto url = download + tag + '/' + name;
+            const auto size = asset.value("size").toInteger();
+            if (asset.value("browser_download_url").toString() != url
+                || !digestPattern.match(digest).hasMatch() || size <= 0 || size > maxDownload)
+                fail("GitHub did not provide valid download details for " + name + '.');
+            latest = published;
+            result = {tag, QUrl(url), digest.mid(7).toLatin1(), qsizetype(size), published};
+            break;
+        }
+    }
+    if (!latest.isValid())
+        fail("No published Kobalt release has a package for this Kobo firmware.");
+    return result;
+}
+
+void install(const Device &device, const Release &release, const QByteArray &zip,
+             const Progress &progress)
+{
+    progress("Checking the download…");
+    const auto files = packageFiles(release, zip, device.qtMajor);
+    verifyDevice(device);
+    QLockFile lock(devicePath(device.root, ".kobalt-install.lock"));
+    if (!lock.tryLock())
+        fail("Another installer is using this Kobo, or the drive is not writable.");
+
+    requireNoPendingUpdate(device.root);
+    const auto current = readDevice(device.root);
+    if (current.kobalt == KobaltState::RemovalPending)
+        fail("Kobalt removal is pending. Eject the Kobo, let it finish, then reconnect.");
+    if (releaseChange(current.installedVersion, release.tag) == ReleaseChange::Downgrade)
+        fail("The Kobo already has a newer Kobalt version.");
+
+    qint64 required = 0;
+    for (const auto &file : files) {
+        required += file.bytes.size();
+        devicePath(device.root, file.path);
+    }
+    // Query the selected path directly so macOS resolves APFS firmlinks.
+    std::error_code spaceError;
+    const auto space = std::filesystem::space(
+            std::filesystem::u8path(device.root.toUtf8().toStdString()), spaceError);
+    if (!spaceError && space.available < quint64(required))
+        fail("The Kobo drive does not have enough free space.");
+
+    progress("Copying Kobalt " + release.tag + "… Keep your Kobo connected.");
+    for (const auto &file : files) {
+        verifyDevice(device);
+        if (file.path == systemPath(device.qtMajor))
+            requireNoPendingUpdate(device.root);
+        const auto path = devicePath(device.root, file.path);
+        if (!QDir().mkpath(QFileInfo(path).absolutePath()))
+            fail("Could not create folders on the Kobo for " + file.path + '.');
+        QSaveFile output(path);
+        if (!output.open(QIODevice::WriteOnly) || output.write(file.bytes) != file.bytes.size()
+            || !output.commit())
+            fail("Could not copy " + file.path + " to the Kobo. " + output.errorString());
+    }
+}
+
+QByteArray fetchReleases()
+{
+    QNetworkAccessManager network;
+    return get(network,
+            QUrl("https://api.github.com/repos/nicoverbruggen/kobalt/releases?per_page=30"),
+            4 * 1024 * 1024);
+}
+
+void downloadAndInstall(const Device &device, const Release &release, const Progress &progress)
+{
+    QNetworkAccessManager network;
+    progress("Downloading Kobalt " + release.tag + "…");
+    install(device, release, get(network, release.url, release.size), progress);
+}
+}
