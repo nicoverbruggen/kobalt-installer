@@ -11,6 +11,7 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QListView>
 #include <QPainter>
@@ -20,6 +21,7 @@
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -104,13 +106,16 @@ void applyTheme(QApplication &app)
     app.setStyleSheet(QString(
             "QWidget#versionRule { background-color: %4; }"
             "QLabel#detail { color: %2; }"
-            "QPushButton { background: %3; color: %4; padding: 0 16px; border: 1px solid %5; border-radius: 6px; }"
+            "QLabel#detail[alert=\"true\"] { color: %4; }"
+            // The border shows the focus. Without "outline: none", Fusion also paints a grey
+            // block behind the text of a button that got its focus from the keyboard.
+            "QPushButton { background: %3; color: %4; padding: 0 16px; border: 1px solid %5; border-radius: 6px; outline: none; }"
             "QPushButton:hover, QPushButton:focus { border: 2px solid %4; }"
             "QPushButton#quiet { border: 1px solid transparent; padding: 0; font-size: 13px; color: %4; text-decoration: underline; }"
             "QPushButton#quiet:focus, QPushButton#quiet:hover { border-color: %5; }"
-            "QPushButton#install { background: %4; color: %3; border: 1px solid %4; padding: 0 15px; border-radius: 5px; }"
-            "QPushButton#install:hover, QPushButton#install:focus { border: 2px solid %5; }"
-            "QPushButton#install:disabled { background: %6; color: %2; border-color: %6; }"
+            "QPushButton[primary=\"true\"] { background: %4; color: %3; border: 1px solid %4; padding: 0 15px; border-radius: 5px; }"
+            "QPushButton[primary=\"true\"]:hover, QPushButton[primary=\"true\"]:focus { border: 2px solid %5; }"
+            "QPushButton[primary=\"true\"]:disabled { background: %6; color: %2; border-color: %6; }"
             "QComboBox { background: %3; color: %4; padding: 0 12px; "
             "border: 1px solid %5; border-radius: 6px; combobox-popup: 0; }"
             "QComboBox:focus { border-color: %4; }"
@@ -125,6 +130,16 @@ void applyTheme(QApplication &app)
             "QProgressBar { background: %6; border: none; }"
             "QProgressBar::chunk { background: %4; }")
             .arg(divider.name(), secondary.name(), paper.name(), ink.name(), outline.name(), wash.name()));
+}
+
+// The style sheet selects on these properties, so a change needs a new polish.
+void setStyleProperty(QWidget *widget, const char *name, bool value)
+{
+    if (widget->property(name).toBool() == value)
+        return;
+    widget->setProperty(name, value);
+    widget->style()->unpolish(widget);
+    widget->style()->polish(widget);
 }
 
 class BookSpine final : public QWidget
@@ -314,18 +329,17 @@ public:
         remove->setObjectName("quiet");
         setup->addAction(remove);
         install = new QPushButton("Install Kobalt");
-        install->setObjectName("install");
+        setStyleProperty(install, "primary", true);
         setup->addAction(install);
 
         auto *activity = new WizardPage;
         activityTitle = activity->title;
         auto *activityLayout = activity->body;
         progress = new QProgressBar;
-        progress->setAccessibleName("Installation progress");
+        progress->setAccessibleName("Progress");
         progress->setTextVisible(false);
         progress->setRange(0, 0);
         progress->setFixedHeight(5);
-
 
         activityStatus = new QLabel;
         activityStatus->setTextFormat(Qt::PlainText);
@@ -335,13 +349,29 @@ public:
         activityLayout->addWidget(activityStatus);
         activityLayout->addSpacing(22);
         activityLayout->addWidget(progress);
-        auto *done = new QPushButton("Done");
-        activity->addAction(done);
-        connect(done, &QPushButton::clicked, this, [this] {
-            pages->setCurrentIndex(0);
+        const auto leaveActivity = [this] {
+            showPage(setupPage);
             updateSelection();
+        };
+        activityBack = new QPushButton("< Back");
+        activity->addAction(activityBack, true);
+        connect(activityBack, &QPushButton::clicked, this, leaveActivity);
+        doneButton = new QPushButton("Done");
+        activity->addAction(doneButton);
+        connect(doneButton, &QPushButton::clicked, this, leaveActivity);
+        tryAgain = new QPushButton("Try again");
+        setStyleProperty(tryAgain, "primary", true);
+        activity->addAction(tryAgain);
+        connect(tryAgain, &QPushButton::clicked, this, [this] {
+            if (!busy && lastOperation) {
+                const auto operation = *lastOperation;
+                runOperation(operation.device, operation.release);
+            }
         });
-        doneButton = done;
+        finishedExit = new QPushButton("Exit");
+        setStyleProperty(finishedExit, "primary", true);
+        activity->addAction(finishedExit);
+        connect(finishedExit, &QPushButton::clicked, this, &QWidget::close);
         pages->addWidget(setup);
         pages->addWidget(activity);
         auto *removal = new WizardPage("Remove Kobalt?");
@@ -359,16 +389,16 @@ public:
         removalDetails->setWordWrap(true);
         removalLayout->addSpacing(22);
         removalLayout->addWidget(removalDetails);
-        auto *cancel = new QPushButton("< Back");
+        cancel = new QPushButton("< Back");
         removal->addAction(cancel, true);
         auto *confirm = new QPushButton("Remove Kobalt");
-        confirm->setObjectName("install");
+        setStyleProperty(confirm, "primary", true);
         removal->addAction(confirm);
         pages->addWidget(removal);
         connect(remove, &QPushButton::clicked, this, [this] { showRemoval(); });
         connect(cancel, &QPushButton::clicked, this, [this] {
             removalDevice.reset();
-            pages->setCurrentIndex(0);
+            showPage(setupPage);
             scan();
         });
         connect(confirm, &QPushButton::clicked, this, [this] {
@@ -379,6 +409,7 @@ public:
             }
         });
         layout->addWidget(pages, 1);
+        setTabOrder({selector, retry, exitButton, back, choose, resume, remove, install});
 
         connect(selector, &QComboBox::currentIndexChanged, this, [this] { updateSelection(); });
         connect(choose, &QPushButton::clicked, this, [this] {
@@ -407,9 +438,9 @@ public:
         activityTitle->setText("Installing Kobalt");
         activityStatus->setText("Preparing the installation.");
         progress->setRange(0, 0);
-        doneButton->hide();
         heading->setText("KOBO INSTALLER");
-        pages->setCurrentIndex(1);
+        setActivity(Activity::Running);
+        showPage(activityPage);
     }
 
     void showRemoval()
@@ -422,7 +453,7 @@ public:
             return;
         removalDevice = device;
         removalTarget->setText(selector->currentText());
-        pages->setCurrentIndex(2);
+        showPage(removalPage);
     }
 
     bool capture(const QString &path, bool openList)
@@ -443,7 +474,111 @@ protected:
             QWidget::closeEvent(event);
     }
 
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        // This window is not a dialog, so Qt has no default button to press.
+        QPushButton *button = nullptr;
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+            button = qobject_cast<QPushButton *>(focusWidget());
+            if (!button)
+                button = primaryAction();
+        } else if (event->key() == Qt::Key_Escape) {
+            button = backAction();
+        }
+        if (button && button->isVisible() && button->isEnabled())
+            button->click();
+        else
+            QWidget::keyPressEvent(event);
+    }
+
 private:
+    enum Page { setupPage, activityPage, removalPage };
+    enum class Activity { Running, AwaitingEject, Finished, Failed };
+
+    struct Operation
+    {
+        installer::Device device;
+        std::optional<installer::Release> release;
+    };
+
+    struct Notice
+    {
+        QString text;
+        bool alert = false;
+        bool retry = false;
+    };
+
+    QPushButton *primaryAction() const
+    {
+        switch (pages->currentIndex()) {
+        case setupPage:
+            if (install->isHidden())
+                return resume;
+            // A reinstall is offered, but Enter does not start one on an up-to-date Kobo.
+            return install->property("primary").toBool() ? install : nullptr;
+        case activityPage:
+            return activityState == Activity::AwaitingEject ? doneButton
+                    : activityState == Activity::Finished ? finishedExit
+                    : activityState == Activity::Failed ? tryAgain : nullptr;
+        default:
+            // Removal changes the Kobo, so Enter does not confirm it.
+            return nullptr;
+        }
+    }
+
+    QPushButton *backAction() const
+    {
+        switch (pages->currentIndex()) {
+        case setupPage:
+            return back;
+        case activityPage:
+            return activityState == Activity::AwaitingEject ? doneButton : activityBack;
+        default:
+            return cancel;
+        }
+    }
+
+    void showPage(Page page)
+    {
+        pages->setCurrentIndex(page);
+        focusAction();
+    }
+
+    // Keeps the keyboard focus on the main action, so that the first key press after a
+    // change does not land on Exit or Back.
+    void focusAction()
+    {
+        auto *button = primaryAction();
+        if (!button && pages->currentIndex() == removalPage)
+            button = cancel;
+        if (button && !button->isHidden() && button->isEnabled())
+            button->setFocus();
+        else
+            setFocus();
+    }
+
+    void setActivity(Activity state)
+    {
+        activityState = state;
+        progress->setVisible(state != Activity::Failed);
+        setStyleProperty(activityStatus, "alert", state == Activity::Failed);
+        activityBack->setVisible(state == Activity::Finished || state == Activity::Failed);
+        doneButton->setVisible(state == Activity::AwaitingEject);
+        tryAgain->setVisible(state == Activity::Failed);
+        finishedExit->setVisible(state == Activity::Finished);
+        focusAction();
+    }
+
+    void showFinished()
+    {
+        activityTitle->setText("Finishing on your Kobo");
+        const bool removed = lastOperation && !lastOperation->release;
+        activityStatus->setText(removed
+                ? "Your Kobo is removing Kobalt and restarts when it is done. You can close this window."
+                : "Your Kobo is installing Kobalt and restarts when it is done. You can close this window.");
+        setActivity(Activity::Finished);
+    }
+
     bool screenGrab(const QString &path)
     {
         auto *popup = QApplication::activePopupWidget();
@@ -459,6 +594,7 @@ private:
 
     void select(const QString &root)
     {
+        selectError.clear();
         try {
             auto device = installer::readDevice(root);
             manualRoot = device.root;
@@ -477,7 +613,8 @@ private:
                 blocked.append(entry);
             showDevices(devices, blocked);
         } catch (const std::exception &error) {
-            status->setText(QString::fromUtf8(error.what()));
+            selectError = QString::fromUtf8(error.what());
+            updateSelection();
         }
     }
 
@@ -506,8 +643,12 @@ private:
         }
         const int index = selector->findData(selected);
         selector->setCurrentIndex(stayedOnWelcome && prefer.isEmpty() && !devices.isEmpty() ? -1 : std::max(0, index));
-        if (!completedRoot.isEmpty() && selector->findData(completedRoot) < 0)
+        if (!completedRoot.isEmpty() && selector->findData(completedRoot) < 0) {
+            // The drive is gone, so the user ejected the Kobo.
+            if (pages->currentIndex() == activityPage && activityState == Activity::AwaitingEject)
+                showFinished();
             completedRoot.clear();
+        }
         updateSelection();
     }
 
@@ -543,8 +684,39 @@ private:
         thread->start();
     }
 
+    Notice notice(const installer::Device *device, installer::ReleaseChange change,
+                  bool hasRelease) const
+    {
+        if (!device) {
+            if (!selectError.isEmpty())
+                return {selectError, true};
+            if (!releaseError.isEmpty())
+                return {releaseError, true, true};
+            if (devices.isEmpty() && unsupported.isEmpty())
+                return {"Looking for your Kobo…"};
+            return {};
+        }
+        if (device->root == completedRoot)
+            return {completedMessage};
+        if (device->kobalt == installer::KobaltState::RemovalPending)
+            return {"Kobalt removal is pending. Eject the Kobo to finish."};
+        if (device->pendingUpdate)
+            return {"An update is pending. Eject the Kobo to apply it."};
+        if (!releaseError.isEmpty())
+            return {releaseError, true, true};
+        if (!hasRelease && (releases.qt5 || releases.qt6))
+            return {"No Kobalt release is available for this firmware."};
+        if (change == installer::ReleaseChange::Downgrade)
+            return {"This Kobo already has a newer Kobalt version."};
+        if (change == installer::ReleaseChange::Reinstall)
+            return {"Kobalt is up to date."};
+        return {};
+    }
+
     void updateSelection()
     {
+        // Read this first: Qt moves the focus to the next control when it hides the focused one.
+        const auto *focused = focusWidget();
         const auto root = selector->currentData().toString();
         selector->setEnabled(!busy && devices.size() > 1);
         const auto index = selector->currentIndex();
@@ -552,6 +724,8 @@ private:
         const bool installed = device && device->kobalt == installer::KobaltState::Installed;
         const bool removing = device && device->kobalt == installer::KobaltState::RemovalPending;
         const bool pending = device && device->pendingUpdate;
+        if (device)
+            selectError.clear();
 
         const auto selected = selectedRelease();
         const auto change = installed && selected
@@ -566,6 +740,8 @@ private:
             install->setText("Reinstall Kobalt");
         else
             install->setText("Update Kobalt");
+        // Nothing needs to be done on an up-to-date Kobo, so a reinstall is not the main action.
+        setStyleProperty(install, "primary", change != installer::ReleaseChange::Reinstall);
 
         auto latest = selected;
         if (!device) {
@@ -577,16 +753,16 @@ private:
         if (latest)
             target = latest->tag;
         else if (!releaseError.isEmpty())
-            target = releaseError;
+            target = "Could not check";
         else if (releases.qt5 || releases.qt6)
-            target = "No release is available for this firmware.";
+            target = "None for this firmware";
         else
-            target = "Checking for the latest release…";
+            target = "Checking…";
 
         const bool welcome = device == nullptr;
         const auto *blocked = welcome && devices.isEmpty() && !unsupported.isEmpty()
                 ? &unsupported.first() : nullptr;
-        heading->setText(welcome && pages->currentIndex() == 0 ? "WELCOME TO KOBALT" : "KOBO INSTALLER");
+        heading->setText(welcome && pages->currentIndex() == setupPage ? "WELCOME TO KOBALT" : "KOBO INSTALLER");
         exitButton->setVisible(welcome);
         back->setVisible(!welcome);
         choose->setVisible(welcome);
@@ -616,26 +792,21 @@ private:
                                                                       : device->installedVersion);
         }
         releaseTag->setText(target);
-        retry->setVisible(!releaseError.isEmpty() && !busy);
         const bool canWrite = !busy && device && root != completedRoot && !pending && !removing;
-        install->setVisible(device != nullptr);
-        install->setEnabled(canWrite && selected.has_value() && change != installer::ReleaseChange::Downgrade);
+        install->setVisible(device && change != installer::ReleaseChange::Downgrade);
+        install->setEnabled(canWrite && selected.has_value());
         remove->setVisible(installed);
         remove->setEnabled(canWrite && installed);
-        if (busy)
-            return;
-        if (!device)
-            status->clear();
-        else if (root == completedRoot)
-            status->setText(completedMessage);
-        else if (removing)
-            status->setText("Kobalt removal is pending. Eject the Kobo to finish.");
-        else if (pending)
-            status->setText("An update is pending. Eject the Kobo to apply it.");
-        else if (change == installer::ReleaseChange::Downgrade)
-            status->setText("This Kobo already has a newer Kobalt version.");
-        else
-            status->clear();
+
+        const auto message = notice(device, change, selected.has_value());
+        status->setText(message.text);
+        setStyleProperty(status, "alert", message.alert);
+        retry->setVisible(message.retry && !busy);
+
+        // Move the focus only when no control had it or the focused control went away, so
+        // that a refresh does not undo the user's own Tab presses.
+        if (!focused || focused == this || focused->isHidden() || !focused->isEnabled())
+            focusAction();
     }
 
     void scan()
@@ -671,6 +842,7 @@ private:
     void runOperation(const installer::Device &device, std::optional<installer::Release> release)
     {
         busy = true;
+        lastOperation = Operation{device, release};
         choose->setEnabled(false);
         updateSelection();
         showInstalling();
@@ -710,14 +882,17 @@ private:
                     activityTitle->setText("Ready to eject");
                     progress->setRange(0, 100);
                     progress->setValue(100);
-                    activityStatus->setText(removing ? "Safely eject your Kobo to remove Kobalt."
-                                                    : "Safely eject your Kobo to apply the update.");
-                    doneButton->show();
+                    activityStatus->setText(removing
+                            ? "Safely eject your Kobo and unplug it. It then removes Kobalt and restarts."
+                            : "Safely eject your Kobo and unplug it. It then installs Kobalt and restarts.");
+                    setActivity(Activity::AwaitingEject);
                 } else {
-                    pages->setCurrentIndex(0);
+                    // The reason stays on this page, where the user was looking when it failed.
+                    activityTitle->setText(removing ? "Removal failed" : "Installation failed");
+                    activityStatus->setText(message);
+                    setActivity(Activity::Failed);
                 }
                 updateSelection();
-                status->setText(message);
             }, Qt::QueuedConnection);
         });
         connect(thread, &QThread::finished, thread, &QObject::deleteLater);
@@ -727,6 +902,9 @@ private:
     QList<installer::Device> devices;
     QList<installer::Unsupported> unsupported;
     std::optional<installer::Device> removalDevice;
+    std::optional<Operation> lastOperation;
+    Activity activityState = Activity::Running;
+    QString selectError;
     QString manualRoot;
     QString completedRoot;
     QString completedMessage;
@@ -742,6 +920,10 @@ private:
     QLabel *activityTitle;
     QLabel *activityStatus;
     QPushButton *doneButton;
+    QPushButton *activityBack;
+    QPushButton *tryAgain;
+    QPushButton *finishedExit;
+    QPushButton *cancel;
     QLabel *releaseTag;
     QLabel *deviceName;
     QLabel *installedLabel;
