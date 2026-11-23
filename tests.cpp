@@ -209,6 +209,21 @@ void discoveryTest()
     check(devices.size() == 2, "Expected two distinct Kobo drives");
     check(devices.at(0).qtMajor == 5 && devices.at(1).qtMajor == 6,
           "Device selection did not preserve each drive's firmware");
+
+    QTemporaryDir old;
+    QTemporaryDir future;
+    check(old.isValid() && future.isValid(), "Could not create the unsupported fixtures");
+    put(old.path(), ".kobo/version", "old,,4.20.14622,,,fixture-model\n");
+    put(future.path(), ".kobo/version", "future,,7.1.0,,,fixture-model\n");
+    QList<installer::Unsupported> unsupported;
+    const auto supported = installer::detectDevices({old.path(), first.path(), unrelated.path(),
+                                                   future.path(), old.path() + "/."}, &unsupported);
+    check(supported.size() == 1, "An unsupported Kobo was listed for installation");
+    check(unsupported.size() == 2, "Expected two distinct unsupported Kobo drives");
+    check(unsupported.at(0).firmware == "4.20.14622" && unsupported.at(0).minimum == "4.38.21908",
+          "Did not report the minimum firmware for an old Kobo");
+    check(unsupported.at(1).firmware == "7.1.0" && unsupported.at(1).minimum.isEmpty(),
+          "Reported a minimum firmware for an unknown firmware line");
 }
 
 void releaseTest()

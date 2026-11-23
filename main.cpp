@@ -391,7 +391,9 @@ public:
         connect(retry, &QPushButton::clicked, this, [this] { checkReleases(); });
         if (!testReleases.isEmpty())
             releases = readReleases(testReleases);
-        showDevices(installer::detectDevices(testDrives));
+        QList<installer::Unsupported> blocked;
+        const auto found = installer::detectDevices(testDrives, &blocked);
+        showDevices(found, blocked);
         if (!testMode) {
             checkReleases();
             connect(&scanTimer, &QTimer::timeout, this, [this] { scan(); });
@@ -465,20 +467,30 @@ private:
                     [&device](const auto &entry) { return entry.root == device.root; });
             if (existing == current.end())
                 current.append(device);
-            showDevices(current, manualRoot);
+            showDevices(current, unsupported, manualRoot);
+        } catch (const installer::UnsupportedFirmware &error) {
+            // Later scans include this folder and report its firmware again.
+            manualRoot = QDir(root).canonicalPath();
+            auto blocked = unsupported;
+            const installer::Unsupported entry{manualRoot, error.firmware, error.minimum};
+            if (!blocked.contains(entry))
+                blocked.append(entry);
+            showDevices(devices, blocked);
         } catch (const std::exception &error) {
             status->setText(QString::fromUtf8(error.what()));
         }
     }
 
-    void showDevices(const QList<installer::Device> &found, const QString &prefer = {})
+    void showDevices(const QList<installer::Device> &found,
+                     const QList<installer::Unsupported> &blocked, const QString &prefer = {})
     {
         const bool stayedOnWelcome = selector->currentIndex() < 0 && !devices.isEmpty();
         const auto previous = selector->currentData().toString();
-        if (prefer.isEmpty() && found == devices && selector->count() > 0)
+        if (prefer.isEmpty() && found == devices && blocked == unsupported && selector->count() > 0)
             return;
         const auto selected = prefer.isEmpty() ? previous : prefer;
         devices = found;
+        unsupported = blocked;
         const QSignalBlocker block(selector);
         selector->clear();
         if (devices.isEmpty())
@@ -572,6 +584,8 @@ private:
             target = "Checking for the latest release…";
 
         const bool welcome = device == nullptr;
+        const auto *blocked = welcome && devices.isEmpty() && !unsupported.isEmpty()
+                ? &unsupported.first() : nullptr;
         heading->setText(welcome && pages->currentIndex() == 0 ? "WELCOME TO KOBALT" : "KOBO INSTALLER");
         exitButton->setVisible(welcome);
         back->setVisible(!welcome);
@@ -580,8 +594,16 @@ private:
         selector->setVisible(device && devices.size() > 1);
         const auto volume = QFileInfo(root).fileName();
         deviceName->setText(device && devices.size() > 1 ? "Choose your Kobo" : device ? (volume.isEmpty() ? QDir::toNativeSeparators(root) : volume)
-                                   : "Connect your Kobo");
-        firmware->setText(device ? "Firmware " + device->firmware : "Connect over USB, then tap Connect on your Kobo.");
+                                   : blocked ? "Kobo not supported" : "Connect your Kobo");
+        if (device)
+            firmware->setText("Firmware " + device->firmware);
+        else if (!blocked)
+            firmware->setText("Connect over USB, then tap Connect on your Kobo.");
+        else if (blocked->minimum.isEmpty())
+            firmware->setText("This Kobo runs firmware " + blocked->firmware + ", which Kobalt does not support.");
+        else
+            firmware->setText("This Kobo runs firmware " + blocked->firmware + ". Kobalt needs "
+                              + blocked->minimum + " or later.");
         firmware->setWordWrap(true);
 
         availableLabel->setContentsMargins(0, installed ? 7 : 0, 0, 0);
@@ -623,13 +645,14 @@ private:
         scanning = true;
         const auto manual = manualRoot;
         auto result = std::make_shared<QList<installer::Device>>();
-        auto *thread = QThread::create([result, manual] {
-            *result = installer::findDevices(manual);
+        auto blocked = std::make_shared<QList<installer::Unsupported>>();
+        auto *thread = QThread::create([result, blocked, manual] {
+            *result = installer::findDevices(manual, blocked.get());
         });
-        connect(thread, &QThread::finished, this, [this, result, manual] {
+        connect(thread, &QThread::finished, this, [this, result, blocked, manual] {
             scanning = false;
             if (!busy && !removalDevice && manual == manualRoot && !selector->view()->isVisible())
-                showDevices(*result);
+                showDevices(*result, *blocked);
         });
         connect(thread, &QThread::finished, thread, &QObject::deleteLater);
         thread->start();
@@ -702,6 +725,7 @@ private:
     }
 
     QList<installer::Device> devices;
+    QList<installer::Unsupported> unsupported;
     std::optional<installer::Device> removalDevice;
     QString manualRoot;
     QString completedRoot;

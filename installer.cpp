@@ -304,6 +304,13 @@ QByteArray get(QNetworkAccessManager &network, const QUrl &url, qsizetype limit,
 }
 }
 
+UnsupportedFirmware::UnsupportedFirmware(const QString &firmware, const QString &minimum)
+    : std::runtime_error(("Kobalt does not support this Kobo firmware: " + firmware).toUtf8().toStdString())
+    , firmware(firmware)
+    , minimum(minimum)
+{
+}
+
 Device readDevice(const QString &root)
 {
     const auto canonical = QDir(root).canonicalPath();
@@ -319,8 +326,11 @@ Device readDevice(const QString &root)
     const int major = match.captured(1).toInt();
     const int minor = match.captured(2).toInt();
     if (!match.hasMatch() || (major == 4 && (minor < 38
-            || (minor == 38 && match.captured(3).toInt() < 21908))) || (major == 5 && minor < 18))
-        fail("Kobalt does not support this Kobo firmware: " + firmware);
+            || (minor == 38 && match.captured(3).toInt() < 21908))) || (major == 5 && minor < 18)) {
+        static const QRegularExpression older(R"(^[1-4]\.)");
+        throw UnsupportedFirmware(firmware, major == 5 ? "5.18"
+                : older.match(firmware).hasMatch() ? "4.38.21908" : QString());
+    }
     const auto state = kobaltState(canonical);
     QString installed;
     bool versionFromBoot = false;
@@ -334,7 +344,7 @@ Device readDevice(const QString &root)
             installed, versionFromBoot, hasPendingUpdate(canonical)};
 }
 
-QList<Device> detectDevices(const QStringList &roots)
+QList<Device> detectDevices(const QStringList &roots, QList<Unsupported> *unsupported)
 {
     QList<Device> devices;
     QSet<QString> seen;
@@ -345,6 +355,12 @@ QList<Device> detectDevices(const QStringList &roots)
                 seen.insert(device.root);
                 devices.append(std::move(device));
             }
+        } catch (const UnsupportedFirmware &error) {
+            const auto canonical = QDir(root).canonicalPath();
+            if (unsupported && !seen.contains(canonical)) {
+                seen.insert(canonical);
+                unsupported->append({canonical, error.firmware, error.minimum});
+            }
         } catch (const std::runtime_error &) {
             // Other mounted volumes do not have a supported Kobo firmware.
         }
@@ -352,7 +368,7 @@ QList<Device> detectDevices(const QStringList &roots)
     return devices;
 }
 
-QList<Device> findDevices(const QString &manualRoot)
+QList<Device> findDevices(const QString &manualRoot, QList<Unsupported> *unsupported)
 {
     QStringList roots;
     for (const auto &volume : QStorageInfo::mountedVolumes()) {
@@ -378,7 +394,7 @@ QList<Device> findDevices(const QString &manualRoot)
     roots.sort();
     if (!manualRoot.isEmpty())
         roots.append(manualRoot);
-    return detectDevices(roots);
+    return detectDevices(roots, unsupported);
 }
 
 ReleaseChange releaseChange(const QString &installed, const QString &available)

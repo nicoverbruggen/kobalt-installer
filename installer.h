@@ -8,6 +8,7 @@
 #include <QUrl>
 
 #include <functional>
+#include <stdexcept>
 
 namespace installer {
 enum class KobaltState { Missing, Installed, RemovalPending };
@@ -41,12 +42,35 @@ struct Release
     QDateTime published;
 };
 
+// A connected Kobo that runs firmware Kobalt cannot be installed on.
+struct Unsupported
+{
+    QString root;
+    QString firmware;
+    // The oldest supported firmware in the same line. Empty when there is none.
+    QString minimum;
+
+    bool operator==(const Unsupported &other) const
+    {
+        return root == other.root && firmware == other.firmware && minimum == other.minimum;
+    }
+};
+
+class UnsupportedFirmware : public std::runtime_error
+{
+public:
+    UnsupportedFirmware(const QString &firmware, const QString &minimum);
+
+    QString firmware;
+    QString minimum;
+};
+
 // Reports the current step and the overall progress from 0 to 100.
 using Progress = std::function<void(const QString &step, int percent)>;
 
 Device readDevice(const QString &root);
-QList<Device> detectDevices(const QStringList &roots);
-QList<Device> findDevices(const QString &manualRoot = {});
+QList<Device> detectDevices(const QStringList &roots, QList<Unsupported> *unsupported = nullptr);
+QList<Device> findDevices(const QString &manualRoot = {}, QList<Unsupported> *unsupported = nullptr);
 ReleaseChange releaseChange(const QString &installed, const QString &available);
 void queueRemoval(const Device &device);
 Release selectRelease(const QByteArray &json, int qtMajor);
