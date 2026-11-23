@@ -741,8 +741,10 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     app.setApplicationName("Kobalt Installer");
     app.setStyle("Fusion");
-    const bool fontsLoaded = registerFonts(app);
     applyTheme(app);
+    // Set the font after the style sheet. On macOS a new style sheet gives labels and buttons
+    // the system font again.
+    const bool fontsLoaded = registerFonts(app);
     QCommandLineParser parser;
     parser.addHelpOption();
     const QCommandLineOption smoke("smoke-test", "Initialize the installer and exit without writing to a Kobo.");
