@@ -661,10 +661,10 @@ private:
             try {
                 if (release) {
                     installer::downloadAndInstall(device, *release,
-                            [this, phase = 0](const QString &step) mutable {
-                        QMetaObject::invokeMethod(this, [this, step, phase = ++phase] {
-                            progress->setRange(0, 4);
-                            progress->setValue(phase);
+                            [this](const QString &step, int percent) {
+                        QMetaObject::invokeMethod(this, [this, step, percent] {
+                            progress->setRange(0, 100);
+                            progress->setValue(percent);
                             activityStatus->setText(step);
                         }, Qt::QueuedConnection);
                     });
@@ -685,8 +685,8 @@ private:
                     completedRoot = root;
                     completedMessage = message;
                     activityTitle->setText("Ready to eject");
-                    progress->setRange(0, 4);
-                    progress->setValue(4);
+                    progress->setRange(0, 100);
+                    progress->setValue(100);
                     activityStatus->setText(removing ? "Safely eject your Kobo to remove Kobalt."
                                                     : "Safely eject your Kobo to apply the update.");
                     doneButton->show();

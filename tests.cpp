@@ -12,6 +12,7 @@
 
 #include <miniz.h>
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace {
@@ -69,9 +70,10 @@ QByteArray package(const char *update, const char *assetPath = asset)
     return result;
 }
 
-void install(const installer::Device &device, const QByteArray &zip)
+void install(const installer::Device &device, const QByteArray &zip,
+             const installer::Progress &progress = [](const auto &, int) {})
 {
-    installer::install(device, {"v1.0-beta.10", {}, digest(zip), zip.size()}, zip, [](const auto &) {});
+    installer::install(device, {"v1.0-beta.10", {}, digest(zip), zip.size()}, zip, progress);
 }
 
 void rejects(const std::function<void()> &attempt, const char *message)
@@ -99,7 +101,7 @@ void fixtureTests()
     auto zip = package(qt5);
     rejects([&] {
         installer::install(device, {"v1.0-beta.10", {}, QByteArray(64, '0'), zip.size()}, zip,
-                           [](const auto &) {});
+                           [](const auto &, int) {});
     }, "Accepted a bad digest");
     check(!QFileInfo::exists(root + '/' + asset), "An invalid package wrote assets");
     put(root, qt6, "pending firmware");
@@ -120,7 +122,11 @@ void fixtureTests()
     rejects([&] { install(reconnected, zip); }, "Accepted a failed manifest write");
     check(!QFileInfo::exists(root + '/' + qt5), "Queued an update before all assets were ready");
     check(QDir().rmdir(root + '/' + manifest), "Could not clear the blocked manifest path");
-    install(reconnected, zip);
+    QList<int> percents;
+    install(reconnected, zip, [&](const auto &, int percent) { percents.append(percent); });
+    check(!percents.isEmpty() && percents.last() == 100
+          && std::is_sorted(percents.cbegin(), percents.cend()),
+          "Progress did not rise to 100 percent");
     check(read(root + '/' + asset) == "fixture", "Did not write the asset");
     check(read(root + '/' + qt5).startsWith(QByteArray::fromHex("1f8b")), "Did not queue the update");
     check(read(root + "/.adds/kobalt/reader-settings.json") == "existing settings",
@@ -246,7 +252,9 @@ int main(int argc, char **argv)
                 const auto release = installer::selectRelease(installer::fetchReleases(), device.qtMajor);
                 tag = release.tag;
                 installer::downloadAndInstall(device, release,
-                        [](const auto &step) { qInfo("%s", qUtf8Printable(step)); });
+                        [](const auto &step, int percent) {
+                            qInfo("%3d%% %s", percent, qUtf8Printable(step));
+                        });
             } else {
                 install(device, read(packagePath));
             }

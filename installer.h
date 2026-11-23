@@ -41,7 +41,8 @@ struct Release
     QDateTime published;
 };
 
-using Progress = std::function<void(const QString &)>;
+// Reports the current step and the overall progress from 0 to 100.
+using Progress = std::function<void(const QString &step, int percent)>;
 
 Device readDevice(const QString &root);
 QList<Device> detectDevices(const QStringList &roots);

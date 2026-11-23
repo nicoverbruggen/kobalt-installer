@@ -34,6 +34,9 @@
 namespace installer {
 namespace {
 constexpr qsizetype maxDownload = 128 * 1024 * 1024;
+// Shares of the progress bar. The download is the slow step on most connections.
+constexpr int downloadedPercent = 60;
+constexpr int checkedPercent = 65;
 const QString assetsPath = ".adds/kobalt/assets/";
 const QString manifestPath = assetsPath + "manifest.json";
 const QString markerPath = ".kobo/version";
@@ -258,7 +261,8 @@ QList<File> packageFiles(const Release &release, const QByteArray &bytes, int qt
     return output;
 }
 
-QByteArray get(QNetworkAccessManager &network, const QUrl &url, qsizetype limit)
+QByteArray get(QNetworkAccessManager &network, const QUrl &url, qsizetype limit,
+               const std::function<void(qsizetype)> &received = {})
 {
     QNetworkRequest request(url);
     request.setRawHeader("User-Agent", "Kobalt-Installer");
@@ -279,6 +283,8 @@ QByteArray get(QNetworkAccessManager &network, const QUrl &url, qsizetype limit)
             reply->abort();
         } else {
             bytes.append(reply->readAll());
+            if (received)
+                received(bytes.size());
         }
     };
     QObject::connect(reply, &QIODevice::readyRead, &loop, read);
@@ -443,7 +449,7 @@ Release selectRelease(const QByteArray &json, int qtMajor)
 void install(const Device &device, const Release &release, const QByteArray &zip,
              const Progress &progress)
 {
-    progress("Checking the download…");
+    progress("Checking the download…", downloadedPercent);
     const auto files = packageFiles(release, zip, device.qtMajor);
     verifyDevice(device);
     QLockFile lock(devicePath(device.root, ".kobalt-install.lock"));
@@ -469,7 +475,10 @@ void install(const Device &device, const Release &release, const QByteArray &zip
     if (!spaceError && space.available < quint64(required))
         fail("The Kobo drive does not have enough free space.");
 
-    progress("Copying Kobalt " + release.tag + "… Keep your Kobo connected.");
+    const auto copying = "Copying Kobalt " + release.tag + "… Keep your Kobo connected.";
+    progress(copying, checkedPercent);
+    qint64 written = 0;
+    int reported = checkedPercent;
     for (const auto &file : files) {
         verifyDevice(device);
         if (file.path == systemPath(device.qtMajor))
@@ -481,6 +490,11 @@ void install(const Device &device, const Release &release, const QByteArray &zip
         if (!output.open(QIODevice::WriteOnly) || output.write(file.bytes) != file.bytes.size()
             || !output.commit())
             fail("Could not copy " + file.path + " to the Kobo. " + output.errorString());
+        written += file.bytes.size();
+        const int percent = required > 0
+                ? checkedPercent + int(written * (100 - checkedPercent) / required) : 100;
+        if (percent != reported)
+            progress(copying, reported = percent);
     }
 }
 
@@ -495,7 +509,19 @@ QByteArray fetchReleases()
 void downloadAndInstall(const Device &device, const Release &release, const Progress &progress)
 {
     QNetworkAccessManager network;
-    progress("Downloading Kobalt " + release.tag + "…");
-    install(device, release, get(network, release.url, release.size), progress);
+    const auto downloading = "Downloading Kobalt " + release.tag + "…";
+    progress(downloading, 0);
+    constexpr qsizetype megabyte = 1000 * 1000;
+    const auto total = (release.size + megabyte / 2) / megabyte;
+    qsizetype reported = 0;
+    const auto zip = get(network, release.url, release.size, [&](qsizetype received) {
+        const auto megabytes = received / megabyte;
+        if (megabytes == reported)
+            return;
+        reported = megabytes;
+        progress(QString("%1 %2 of %3 MB").arg(downloading).arg(megabytes).arg(total),
+                 int(qint64(received) * downloadedPercent / release.size));
+    });
+    install(device, release, zip, progress);
 }
 }
