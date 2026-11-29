@@ -94,6 +94,6 @@ struct Releases
 Releases readReleases(const QByteArray &json);
 void install(const Device &device, const Release &release, const QByteArray &zip,
              const Progress &progress);
-QByteArray fetchReleases();
+Releases fetchReleases();
 void downloadAndInstall(const Device &device, const Release &release, const Progress &progress);
 }

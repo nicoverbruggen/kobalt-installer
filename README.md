@@ -1,6 +1,6 @@
 # Kobalt Installer
 
-Install a published [Kobalt](https://github.com/nicoverbruggen/kobalt) release on a Kobo over USB. The installer finds connected Kobo drives, or you can choose the drive folder manually. It shows the installed version and the release available for the selected Kobo. You can also remove Kobalt and keep your reading data and settings. Safely eject the device to apply the change.
+Install a published [Kobalt](https://github.com/nicoverbruggen/kobalt) release on a Kobo over USB. The installer finds connected Kobo drives, or you can choose the drive folder manually. It shows the installed version and the most recently published stable or prerelease package for that Kobo, including releases that predate OTA updates. Drafts and nightly builds are excluded. You can also remove Kobalt and keep your reading data and settings. Safely eject the device to apply the change.
 
 Build with CMake 3.22+, Ninja, a native compiler, and Qt 6.11+ with Widgets and Network. If needed, pass `-DCMAKE_PREFIX_PATH=/path/to/qt` when configuring. Build and test from this repository’s root.
 

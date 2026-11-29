@@ -663,7 +663,7 @@ private:
         auto error = std::make_shared<QString>();
         auto *thread = QThread::create([result, error] {
             try {
-                *result = installer::readReleases(installer::fetchReleases());
+                *result = installer::fetchReleases();
                 if (!result->qt5.release && !result->qt6.release && result->qt5.error.isEmpty() && result->qt6.error.isEmpty())
                     *error = "No Kobo release is available.";
             } catch (const std::exception &failure) {

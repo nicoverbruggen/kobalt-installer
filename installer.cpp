@@ -492,17 +492,22 @@ void queueRemoval(const Device &device)
     }
 }
 
-Releases readReleases(const QByteArray &json)
+namespace {
+struct ReleaseSearch
+{
+    Releases results;
+    QDateTime latest5, latest6;
+};
+
+qsizetype readReleasePage(const QByteArray &json, ReleaseSearch &search)
 {
     const auto document = QJsonDocument::fromJson(json);
     if (!document.isArray())
         fail("GitHub returned an invalid release list.");
-    Releases results;
     const QString download = "https://github.com/nicoverbruggen/kobalt/releases/download/";
     static const QRegularExpression tagPattern(R"(^v\d+\.\d+(?:\.\d+)?(?:-(?:alpha|beta|rc)\.\d+)?$)",
                                                QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression digestPattern("^sha256:[0-9a-f]{64}$");
-    QDateTime latest5, latest6;
     for (const auto &value : document.array()) {
         const auto entry = value.toObject();
         const auto tag = entry.value("tag_name").toString();
@@ -516,8 +521,8 @@ Releases readReleases(const QByteArray &json)
             const bool qt5 = name == "Kobalt-qt5.zip";
             if ((!qt5 && name != "Kobalt-qt6.zip") || asset.value("state").toString() != "uploaded")
                 continue;
-            auto &result = qt5 ? results.qt5 : results.qt6;
-            auto &latest = qt5 ? latest5 : latest6;
+            auto &result = qt5 ? search.results.qt5 : search.results.qt6;
+            auto &latest = qt5 ? search.latest5 : search.latest6;
             if (latest.isValid() && published <= latest)
                 continue;
             const auto digest = asset.value("digest").toString();
@@ -531,7 +536,15 @@ Releases readReleases(const QByteArray &json)
             latest = published;
         }
     }
-    return results;
+    return document.array().size();
+}
+}
+
+Releases readReleases(const QByteArray &json)
+{
+    ReleaseSearch search;
+    readReleasePage(json, search);
+    return search.results;
 }
 
 void install(const Device &device, const Release &release, const QByteArray &zip,
@@ -606,12 +619,15 @@ void install(const Device &device, const Release &release, const QByteArray &zip
     copy(package.firmware);
 }
 
-QByteArray fetchReleases()
+Releases fetchReleases()
 {
     QNetworkAccessManager network;
-    return get(network,
-            QUrl("https://api.github.com/repos/nicoverbruggen/kobalt/releases?per_page=30"),
-            4 * 1024 * 1024);
+    ReleaseSearch search;
+    for (int page = 1; ; ++page) {
+        const QUrl url(QString("https://api.github.com/repos/nicoverbruggen/kobalt/releases?per_page=30&page=%1").arg(page));
+        if (readReleasePage(get(network, url, 4 * 1024 * 1024), search) < 30)
+            return search.results;
+    }
 }
 
 void downloadAndInstall(const Device &device, const Release &release, const Progress &progress)

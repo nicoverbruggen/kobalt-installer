@@ -429,7 +429,7 @@ int main(int argc, char **argv)
             const auto packagePath = app.arguments().at(2);
             QString tag = "v1.0-beta.10";
             if (packagePath == "--download") {
-                const auto releases = installer::readReleases(installer::fetchReleases());
+                const auto releases = installer::fetchReleases();
                 const auto &target = device.qtMajor == 5 ? releases.qt5 : releases.qt6;
                 if (!target.release)
                     throw std::runtime_error(target.error.isEmpty() ? "No release for this Kobo"
