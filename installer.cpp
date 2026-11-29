@@ -41,6 +41,12 @@ const QString assetsPath = ".adds/kobalt/assets/";
 const QString manifestPath = assetsPath + "manifest.json";
 const QString markerPath = ".kobo/version";
 const QString removalMarker = ".adds/kobalt/uninstall";
+// Beta 11 and later install a release, with its own removal marker. The reader
+// copies the old profile into userdata/ on its first start.
+const QString releasePath = ".adds/kobalt/releases/current/";
+const QString releaseManifest = releasePath + "manifest.json";
+const QString releaseMarker = ".adds/kobalt/releases/uninstall";
+const QString profilePath = ".adds/kobalt/userdata";
 
 [[noreturn]] void fail(const QString &message)
 {
@@ -85,7 +91,7 @@ KobaltState kobaltState(const QString &root)
     const auto hasFile = [&](const QString &path) {
         return QFileInfo(devicePath(root, path)).isFile();
     };
-    const bool installed = hasFile(removalMarker);
+    const bool installed = hasFile(removalMarker) || hasFile(releaseMarker);
     if (hasFile(".adds/kobalt/uninstall-now")
         || (!installed && (hasFile(".adds/kobalt/.initialized")
                            || hasFile(".adds/.kobalt.initialized"))))
@@ -222,6 +228,50 @@ struct File
     QByteArray bytes;
 };
 
+// Beta 11 and later: the payload under releases/current/package, listed with
+// sizes and checksums in releases/current/manifest.json. Copy the payload first,
+// then the version and manifest, and the firmware update file last.
+QList<File> releaseFiles(const Release &release, Zip &zip,
+                         QHash<QString, mz_zip_archive_file_stat> &entries, int qtMajor)
+{
+    const auto system = systemPath(qtMajor);
+    const auto versionPath = releasePath + "version";
+    if (!entries.contains(versionPath) || !entries.contains(system))
+        fail("The package is missing its version or firmware update file.");
+    const auto manifestBytes = zip.read(entries.take(releaseManifest));
+    const auto versionBytes = zip.read(entries.take(versionPath));
+    const auto update = zip.read(entries.take(system));
+    const auto manifest = QJsonDocument::fromJson(manifestBytes).object();
+    const auto payload = manifest.value("files").toObject();
+    const auto version = QString::fromUtf8(versionBytes).trimmed();
+    if (manifest.value("format").toInt() != 1
+        || manifest.value("product").toString() != "kobalt-kobo"
+        || manifest.value("target").toString() != QString("qt%1").arg(qtMajor)
+        || manifest.value("tag").toString() != release.tag || version != release.tag
+        || !payload.contains("libraries/kobalt.so") || !payload.contains("assets/manifest.json")
+        || !update.startsWith(QByteArray::fromHex("1f8b")))
+        fail("The release package has an invalid manifest or update file.");
+
+    QList<File> output;
+    for (auto it = payload.begin(); it != payload.end(); ++it) {
+        const auto path = releasePath + "package/" + it.key();
+        if (!validRelativePath(it.key()) || !entries.contains(path))
+            fail("The package is missing a file: " + it.key());
+        auto data = zip.read(entries.take(path));
+        const auto item = it.value().toObject();
+        if (data.size() != item.value("size").toInteger(-1)
+            || sha256(data) != item.value("sha256").toString().toLatin1())
+            fail("The package contains a damaged file: " + it.key());
+        output.append({ path, std::move(data) });
+    }
+    if (!entries.isEmpty())
+        fail("The package contains files outside its release manifest.");
+    output.append({ versionPath, versionBytes });
+    output.append({ releaseManifest, manifestBytes });
+    output.append({ system, update });
+    return output;
+}
+
 QList<File> packageFiles(const Release &release, const QByteArray &bytes, int qtMajor)
 {
     if (bytes.size() != release.size || sha256(bytes) != release.digest)
@@ -230,6 +280,8 @@ QList<File> packageFiles(const Release &release, const QByteArray &bytes, int qt
     Zip zip(bytes);
     auto entries = zip.files();
     const auto system = systemPath(qtMajor);
+    if (entries.contains(releaseManifest))
+        return releaseFiles(release, zip, entries, qtMajor);
     if (!entries.contains(manifestPath) || !entries.contains(system))
         fail("The package is missing the asset manifest or firmware update file.");
     const auto manifestBytes = zip.read(entries.take(manifestPath));
@@ -335,9 +387,14 @@ Device readDevice(const QString &root)
     QString installed;
     bool versionFromBoot = false;
     if (state == KobaltState::Installed) {
-        installed = readVersion(canonical, ".adds/kobalt/last-boot.json", "kobalt_version");
+        // Beta 11 records its boot in userdata/; older betas in the folder itself.
+        installed = readVersion(canonical, profilePath + "/last-boot.json", "kobalt_version");
+        if (installed.isEmpty())
+            installed = readVersion(canonical, ".adds/kobalt/last-boot.json", "kobalt_version");
         versionFromBoot = !installed.isEmpty();
         if (!versionFromBoot)
+            installed = readVersion(canonical, releaseManifest, "tag");
+        if (installed.isEmpty())
             installed = readVersion(canonical, manifestPath, "version");
     }
     return {canonical, firmware, sha256(bytes), major == 4 ? 5 : 6, state,
@@ -419,10 +476,13 @@ void queueRemoval(const Device &device)
     requireNoPendingUpdate(device.root);
     if (kobaltState(device.root) != KobaltState::Installed)
         fail("No active Kobalt installation was found on this Kobo.");
-    verifyDevice(device);
-    QFile markerFile(devicePath(device.root, removalMarker));
-    if (!markerFile.remove())
-        fail("Could not queue Kobalt removal. " + markerFile.errorString());
+    // Clear the old marker before the release marker, as the website does.
+    for (const auto &path : { removalMarker, releaseMarker }) {
+        verifyDevice(device);
+        QFile markerFile(devicePath(device.root, path));
+        if (markerFile.exists() && !markerFile.remove())
+            fail("Could not queue Kobalt removal. " + markerFile.errorString());
+    }
 }
 
 Release selectRelease(const QByteArray &json, int qtMajor)
@@ -478,6 +538,23 @@ void install(const Device &device, const Release &release, const QByteArray &zip
         fail("Kobalt removal is pending. Eject the Kobo, let it finish, then reconnect.");
     if (releaseChange(current.installedVersion, release.tag) == ReleaseChange::Downgrade)
         fail("The Kobo already has a newer Kobalt version.");
+    const auto exists = [&](const QString &path) {
+        return QFileInfo::exists(devicePath(device.root, path));
+    };
+    if (exists(".adds/kobalt/releases/.trial"))
+        fail("Kobalt is finishing an update. Eject the Kobo, open a book in Kobalt, then reconnect.");
+    const bool releaseLayout = files.first().path.startsWith(releasePath);
+    const bool migrated = exists(profilePath) || exists(releaseMarker);
+    if (!releaseLayout && migrated)
+        fail("This Kobalt version cannot use the reading data on this Kobo.");
+    if (releaseLayout && !migrated) {
+        // Kobalt copies this profile on its first start. The database must be complete.
+        for (const auto &sidecar : { "-wal", "-shm", "-journal" }) {
+            if (exists(".adds/kobalt/kobalt.sqlite" + QString(sidecar)))
+                fail("Kobalt's database is still open. Open and close a book in Kobalt, "
+                     "then reconnect.");
+        }
+    }
 
     qint64 required = 0;
     for (const auto &file : files) {
