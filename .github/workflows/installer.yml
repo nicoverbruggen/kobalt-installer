@@ -118,3 +118,36 @@ jobs:
           name: Kobalt-Installer-macOS-arm64
           path: build/Kobalt-Installer-macOS-arm64.zip
           if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: Kobalt-Installer-*
+          merge-multiple: true
+          path: packages
+      - name: Publish tested installer packages
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?(-(alpha|beta|rc)\.[0-9]+)?$ ]] || { echo "Invalid installer version tag: $TAG" >&2; exit 2; }
+          files=(Kobalt-Installer-Windows-{x64,arm64}.exe Kobalt-Installer-{x86_64,aarch64}.AppImage Kobalt-Installer-macOS-arm64.zip)
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            test "$draft" = true
+          else
+            prerelease=false
+            [[ "$TAG" != *-* ]] || prerelease=true
+            gh release create "$TAG" --verify-tag --draft --prerelease="$prerelease" --generate-notes --title "Kobalt Installer $TAG"
+          fi
+          gh release upload "$TAG" "${files[@]}" SHA256SUMS --clobber
+          gh release edit "$TAG" --draft=false
