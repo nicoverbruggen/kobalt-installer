@@ -16,6 +16,8 @@ jobs:
             runner: windows-2025
             qt_host: windows
             qt_arch: win64_msvc2022_64
+            # aqtinstall 3.3.0 uses the old shared index for Windows x64.
+            aqt_source: git+https://github.com/miurahr/aqtinstall.git@7e5a5c3d95cf962cfc2f36c86ffa0d2c07f1a0d4
           - arch: arm64
             runner: windows-11-arm
             qt_host: windows_arm64
@@ -28,6 +30,7 @@ jobs:
           version: '6.11.3'
           host: ${{ matrix.qt_host }}
           arch: ${{ matrix.qt_arch }}
+          aqtsource: ${{ matrix.aqt_source }}
           dir: ${{ github.workspace }}/build/sdk
       - name: Install NSIS
         run: choco install nsis --yes --no-progress
