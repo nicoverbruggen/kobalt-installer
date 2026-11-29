@@ -187,6 +187,7 @@ void fixtureTests()
     put(root, ".kobo/version", "other-serial,,4.38.21908,,,fixture-model\n");
     rejects([&] { install(device, zip); }, "Installed to a different device");
     const auto reconnected = installer::readDevice(root);
+    check(!device.sameDrive(reconnected), "A replacement Kobo inherited the previous identity");
     put(root, ".adds/kobalt/.initialized", "1");
     check(installer::readDevice(root).kobalt == installer::KobaltState::RemovalPending,
           "Did not detect the pending removal");

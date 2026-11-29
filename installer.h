@@ -26,9 +26,14 @@ struct Device
     bool versionFromBoot;
     bool pendingUpdate;
 
+    bool sameDrive(const Device &other) const
+    {
+        return root == other.root && identity == other.identity;
+    }
+
     bool operator==(const Device &other) const
     {
-        return root == other.root && identity == other.identity && kobalt == other.kobalt
+        return sameDrive(other) && kobalt == other.kobalt
                 && installedVersion == other.installedVersion && versionFromBoot == other.versionFromBoot
                 && pendingUpdate == other.pendingUpdate;
     }
