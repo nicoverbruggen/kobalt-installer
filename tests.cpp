@@ -304,6 +304,11 @@ void releaseLayoutTest()
     check(QDir(root + "/.adds/kobalt/releases").removeRecursively(), "Could not clear the trial");
     check(!QFileInfo::exists(root + '/' + qt5), "A refused release queued an update");
 
+    const QString blockedManifest = root + "/.adds/kobalt/releases/current/manifest.json";
+    check(QDir().mkpath(blockedManifest), "Could not block the release manifest");
+    rejects([&] { installRelease(device, releasePackage(qt5)); }, "Ignored a failed release manifest write");
+    check(!QFileInfo::exists(root + '/' + qt5), "Queued firmware before the release manifest");
+    check(QDir().rmdir(blockedManifest), "Could not unblock the release manifest");
     installRelease(device, releasePackage(qt5));
     const QString current = root + "/.adds/kobalt/releases/current/";
     check(read(current + "package/libraries/kobalt.so") == "reader", "Did not copy the reader");

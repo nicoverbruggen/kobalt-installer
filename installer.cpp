@@ -231,7 +231,16 @@ struct File
 // Beta 11 and later: the payload under releases/current/package, listed with
 // sizes and checksums in releases/current/manifest.json. Copy the payload first,
 // then the version and manifest, and the firmware update file last.
-QList<File> releaseFiles(const Release &release, Zip &zip,
+enum class Layout { Legacy, Release };
+
+struct Package
+{
+    Layout layout;
+    QList<File> files;
+    File firmware;
+};
+
+Package releaseFiles(const Release &release, Zip &zip,
                          QHash<QString, mz_zip_archive_file_stat> &entries, int qtMajor)
 {
     const auto system = systemPath(qtMajor);
@@ -268,11 +277,10 @@ QList<File> releaseFiles(const Release &release, Zip &zip,
         fail("The package contains files outside its release manifest.");
     output.append({ versionPath, versionBytes });
     output.append({ releaseManifest, manifestBytes });
-    output.append({ system, update });
-    return output;
+    return { Layout::Release, std::move(output), { system, update } };
 }
 
-QList<File> packageFiles(const Release &release, const QByteArray &bytes, int qtMajor)
+Package packageFiles(const Release &release, const QByteArray &bytes, int qtMajor)
 {
     if (bytes.size() != release.size || sha256(bytes) != release.digest)
         fail("The download did not match GitHub’s SHA-256 checksum.");
@@ -309,8 +317,7 @@ QList<File> packageFiles(const Release &release, const QByteArray &bytes, int qt
     if (!entries.isEmpty())
         fail("The package contains files outside its asset manifest.");
     output.append({ manifestPath, manifestBytes });
-    output.append({ system, update });
-    return output;
+    return { Layout::Legacy, std::move(output), { system, update } };
 }
 
 QByteArray get(QNetworkAccessManager &network, const QUrl &url, qsizetype limit,
@@ -526,7 +533,7 @@ void install(const Device &device, const Release &release, const QByteArray &zip
              const Progress &progress)
 {
     progress("Checking the download…", downloadedPercent);
-    const auto files = packageFiles(release, zip, device.qtMajor);
+    const auto package = packageFiles(release, zip, device.qtMajor);
     verifyDevice(device);
     QLockFile lock(devicePath(device.root, ".kobalt-install.lock"));
     if (!lock.tryLock())
@@ -543,7 +550,7 @@ void install(const Device &device, const Release &release, const QByteArray &zip
     };
     if (exists(".adds/kobalt/releases/.trial"))
         fail("Kobalt is finishing an update. Eject the Kobo, open a book in Kobalt, then reconnect.");
-    const bool releaseLayout = files.first().path.startsWith(releasePath);
+    const bool releaseLayout = package.layout == Layout::Release;
     const bool migrated = exists(profilePath) || exists(releaseMarker);
     if (!releaseLayout && migrated)
         fail("This Kobalt version cannot use the reading data on this Kobo.");
@@ -556,8 +563,9 @@ void install(const Device &device, const Release &release, const QByteArray &zip
         }
     }
 
-    qint64 required = 0;
-    for (const auto &file : files) {
+    devicePath(device.root, package.firmware.path);
+    qint64 required = package.firmware.bytes.size();
+    for (const auto &file : package.files) {
         required += file.bytes.size();
         devicePath(device.root, file.path);
     }
@@ -572,10 +580,8 @@ void install(const Device &device, const Release &release, const QByteArray &zip
     progress(copying, checkedPercent);
     qint64 written = 0;
     int reported = checkedPercent;
-    for (const auto &file : files) {
+    const auto copy = [&](const File &file) {
         verifyDevice(device);
-        if (file.path == systemPath(device.qtMajor))
-            requireNoPendingUpdate(device.root);
         const auto path = devicePath(device.root, file.path);
         if (!QDir().mkpath(QFileInfo(path).absolutePath()))
             fail("Could not create folders on the Kobo for " + file.path + '.');
@@ -588,7 +594,11 @@ void install(const Device &device, const Release &release, const QByteArray &zip
                 ? checkedPercent + int(written * (100 - checkedPercent) / required) : 100;
         if (percent != reported)
             progress(copying, reported = percent);
-    }
+    };
+    for (const auto &file : package.files)
+        copy(file);
+    requireNoPendingUpdate(device.root);
+    copy(package.firmware);
 }
 
 QByteArray fetchReleases()
