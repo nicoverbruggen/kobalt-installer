@@ -8,6 +8,7 @@
 #include <QUrl>
 
 #include <functional>
+#include <optional>
 #include <stdexcept>
 
 namespace installer {
@@ -73,7 +74,19 @@ QList<Device> detectDevices(const QStringList &roots, QList<Unsupported> *unsupp
 QList<Device> findDevices(const QString &manualRoot = {}, QList<Unsupported> *unsupported = nullptr);
 ReleaseChange releaseChange(const QString &installed, const QString &available);
 void queueRemoval(const Device &device);
-Release selectRelease(const QByteArray &json, int qtMajor);
+struct ReleaseResult
+{
+    std::optional<Release> release;
+    QString error;
+};
+
+struct Releases
+{
+    ReleaseResult qt5;
+    ReleaseResult qt6;
+};
+
+Releases readReleases(const QByteArray &json);
 void install(const Device &device, const Release &release, const QByteArray &zip,
              const Progress &progress);
 QByteArray fetchReleases();

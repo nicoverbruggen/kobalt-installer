@@ -33,25 +33,6 @@
 #include <stdexcept>
 
 namespace {
-struct Releases
-{
-    std::optional<installer::Release> qt5;
-    std::optional<installer::Release> qt6;
-};
-
-Releases readReleases(const QByteArray &json)
-{
-    Releases result;
-    for (const int target : {5, 6}) {
-        try {
-            (target == 5 ? result.qt5 : result.qt6) = installer::selectRelease(json, target);
-        } catch (const std::runtime_error &) {
-            // A release can publish packages for only one firmware family.
-        }
-    }
-    return result;
-}
-
 bool registerFonts(QApplication &app)
 {
     bool loaded = true;
@@ -420,8 +401,14 @@ public:
         });
         connect(install, &QPushButton::clicked, this, [this] { start(); });
         connect(retry, &QPushButton::clicked, this, [this] { checkReleases(); });
-        if (!testReleases.isEmpty())
-            releases = readReleases(testReleases);
+        if (!testReleases.isEmpty()) {
+            try {
+                releases = installer::readReleases(testReleases);
+            } catch (const std::exception &failure) {
+                releaseError = QString::fromUtf8(failure.what());
+            }
+            releasesChecked = true;
+        }
         QList<installer::Unsupported> blocked;
         const auto found = installer::detectDevices(testDrives, &blocked);
         showDevices(found, blocked);
@@ -657,25 +644,28 @@ private:
         const auto index = selector->currentIndex();
         if (index < 0 || index >= devices.size())
             return std::nullopt;
-        return devices.at(index).qtMajor == 5 ? releases.qt5 : releases.qt6;
+        return devices.at(index).qtMajor == 5 ? releases.qt5.release : releases.qt6.release;
     }
 
     void checkReleases()
     {
+        releasesChecked = false;
+        releases = {};
         releaseError.clear();
         updateSelection();
-        auto result = std::make_shared<Releases>();
+        auto result = std::make_shared<installer::Releases>();
         auto error = std::make_shared<QString>();
         auto *thread = QThread::create([result, error] {
             try {
-                *result = readReleases(installer::fetchReleases());
-                if (!result->qt5 && !result->qt6)
+                *result = installer::readReleases(installer::fetchReleases());
+                if (!result->qt5.release && !result->qt6.release && result->qt5.error.isEmpty() && result->qt6.error.isEmpty())
                     *error = "No Kobo release is available.";
             } catch (const std::exception &failure) {
                 *error = QString::fromUtf8(failure.what());
             }
         });
         connect(thread, &QThread::finished, this, [this, result, error] {
+            releasesChecked = true;
             releases = *result;
             releaseError = *error;
             updateSelection();
@@ -684,14 +674,25 @@ private:
         thread->start();
     }
 
+    QString releaseIssue(const installer::Device *device) const
+    {
+        if (!releaseError.isEmpty())
+            return releaseError;
+        if (device)
+            return device->qtMajor == 5 ? releases.qt5.error : releases.qt6.error;
+        if (!releases.qt5.release && !releases.qt6.release)
+            return releases.qt5.error.isEmpty() ? releases.qt6.error : releases.qt5.error;
+        return {};
+    }
+
     Notice notice(const installer::Device *device, installer::ReleaseChange change,
                   bool hasRelease) const
     {
         if (!device) {
             if (!selectError.isEmpty())
                 return {selectError, true};
-            if (!releaseError.isEmpty())
-                return {releaseError, true, true};
+            if (!releaseIssue(device).isEmpty())
+                return {releaseIssue(device), true, true};
             if (devices.isEmpty() && unsupported.isEmpty())
                 return {"Looking for your Kobo…"};
             return {};
@@ -702,9 +703,9 @@ private:
             return {"Kobalt removal is pending. Eject the Kobo to finish."};
         if (device->pendingUpdate)
             return {"An update is pending. Eject the Kobo to apply it."};
-        if (!releaseError.isEmpty())
-            return {releaseError, true, true};
-        if (!hasRelease && (releases.qt5 || releases.qt6))
+        if (!releaseIssue(device).isEmpty())
+            return {releaseIssue(device), true, true};
+        if (!hasRelease && releasesChecked)
             return {"No Kobalt release is available for this firmware."};
         if (change == installer::ReleaseChange::Downgrade)
             return {"This Kobo already has a newer Kobalt version."};
@@ -745,16 +746,16 @@ private:
 
         auto latest = selected;
         if (!device) {
-            latest = releases.qt5;
-            if (releases.qt6 && (!latest || releases.qt6->published > latest->published))
-                latest = releases.qt6;
+            latest = releases.qt5.release;
+            if (releases.qt6.release && (!latest || releases.qt6.release->published > latest->published))
+                latest = releases.qt6.release;
         }
         QString target;
         if (latest)
             target = latest->tag;
-        else if (!releaseError.isEmpty())
+        else if (!releaseIssue(device).isEmpty())
             target = "Could not check";
-        else if (releases.qt5 || releases.qt6)
+        else if (releasesChecked)
             target = "None for this firmware";
         else
             target = "Checking…";
@@ -908,8 +909,9 @@ private:
     QString manualRoot;
     QString completedRoot;
     QString completedMessage;
-    Releases releases;
+    installer::Releases releases;
     QString releaseError;
+    bool releasesChecked = false;
     QStackedWidget *pages;
     QLabel *heading;
     QPushButton *exitButton;

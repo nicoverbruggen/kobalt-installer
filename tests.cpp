@@ -395,8 +395,19 @@ void releaseTest()
         entry("nightly", "2026-11-23T20:00:00Z", false),
         entry("v1.0-beta.10", "2026-11-22T20:00:00Z", false),
         entry("v1.0", "2026-11-23T20:00:00Z", true)}).toJson();
-    check(installer::selectRelease(json, 5).tag == "v1.0-beta.10", "Selected the wrong release");
-    rejects([&] { installer::selectRelease(json, 6); }, "Accepted a release without a Qt 6 package");
+    check(installer::readReleases(json).qt5.release.value().tag == "v1.0-beta.10", "Selected the wrong release");
+    const auto missing = installer::readReleases(json).qt6;
+    check(!missing.release && missing.error.isEmpty(), "Misreported an absent package");
+    auto mixed = entry("v1.0", "2026-11-24T20:00:00Z", false);
+    auto assets = mixed.value("assets").toArray();
+    auto broken = assets.first().toObject();
+    broken["name"] = "Kobalt-qt6.zip";
+    assets.append(broken);
+    mixed["assets"] = assets;
+    const auto releases = installer::readReleases(QJsonDocument(QJsonArray{mixed}).toJson());
+    check(releases.qt5.release && !releases.qt6.release && !releases.qt6.error.isEmpty(),
+          "Invalid Qt 6 metadata hid the valid Qt 5 release or its own error");
+    rejects([] { installer::readReleases("invalid"); }, "Accepted an invalid release list");
 }
 }
 
@@ -417,7 +428,12 @@ int main(int argc, char **argv)
             const auto packagePath = app.arguments().at(2);
             QString tag = "v1.0-beta.10";
             if (packagePath == "--download") {
-                const auto release = installer::selectRelease(installer::fetchReleases(), device.qtMajor);
+                const auto releases = installer::readReleases(installer::fetchReleases());
+                const auto &target = device.qtMajor == 5 ? releases.qt5 : releases.qt6;
+                if (!target.release)
+                    throw std::runtime_error(target.error.isEmpty() ? "No release for this Kobo"
+                                                                    : target.error.toStdString());
+                const auto &release = *target.release;
                 tag = release.tag;
                 installer::downloadAndInstall(device, release,
                         [](const auto &step, int percent) {

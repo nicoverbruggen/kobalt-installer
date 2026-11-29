@@ -492,41 +492,46 @@ void queueRemoval(const Device &device)
     }
 }
 
-Release selectRelease(const QByteArray &json, int qtMajor)
+Releases readReleases(const QByteArray &json)
 {
-    const auto releases = QJsonDocument::fromJson(json).array();
-    const auto name = QString("Kobalt-qt%1.zip").arg(qtMajor);
+    const auto document = QJsonDocument::fromJson(json);
+    if (!document.isArray())
+        fail("GitHub returned an invalid release list.");
+    Releases results;
     const QString download = "https://github.com/nicoverbruggen/kobalt/releases/download/";
     static const QRegularExpression tagPattern(R"(^v\d+\.\d+(?:\.\d+)?(?:-(?:alpha|beta|rc)\.\d+)?$)",
                                                QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression digestPattern("^sha256:[0-9a-f]{64}$");
-    QDateTime latest;
-    Release result{};
-    for (const auto &value : releases) {
+    QDateTime latest5, latest6;
+    for (const auto &value : document.array()) {
         const auto entry = value.toObject();
         const auto tag = entry.value("tag_name").toString();
         const auto published = QDateTime::fromString(entry.value("published_at").toString(), Qt::ISODate);
         if (entry.value("draft").toBool() || !tagPattern.match(tag).hasMatch()
-            || !published.isValid() || (latest.isValid() && published <= latest))
+            || !published.isValid())
             continue;
         for (const auto &value : entry.value("assets").toArray()) {
             const auto asset = value.toObject();
-            if (asset.value("name").toString() != name || asset.value("state").toString() != "uploaded")
+            const auto name = asset.value("name").toString();
+            const bool qt5 = name == "Kobalt-qt5.zip";
+            if ((!qt5 && name != "Kobalt-qt6.zip") || asset.value("state").toString() != "uploaded")
+                continue;
+            auto &result = qt5 ? results.qt5 : results.qt6;
+            auto &latest = qt5 ? latest5 : latest6;
+            if (latest.isValid() && published <= latest)
                 continue;
             const auto digest = asset.value("digest").toString();
             const auto url = download + tag + '/' + name;
             const auto size = asset.value("size").toInteger();
             if (asset.value("browser_download_url").toString() != url
                 || !digestPattern.match(digest).hasMatch() || size <= 0 || size > maxDownload)
-                fail("GitHub did not provide valid download details for " + name + '.');
+                result = { {}, "GitHub did not provide valid download details for " + name + '.' };
+            else
+                result = { Release{tag, QUrl(url), digest.mid(7).toLatin1(), qsizetype(size), published}, {} };
             latest = published;
-            result = {tag, QUrl(url), digest.mid(7).toLatin1(), qsizetype(size), published};
-            break;
         }
     }
-    if (!latest.isValid())
-        fail("No published Kobalt release has a package for this Kobo firmware.");
-    return result;
+    return results;
 }
 
 void install(const Device &device, const Release &release, const QByteArray &zip,
